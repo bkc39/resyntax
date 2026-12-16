@@ -113,6 +113,23 @@
   #:constructor-name constructor:refactoring-rule)
 
 
+;; Every rule in a suite is tried on the same syntax object in turn, so the last one prepared is kept.
+;; Rules then share the work of pushing the new scope down to the subforms they all inspect.
+(define last-prepared (make-ephemeron #false #false))
+
+
+(define (prepare-syntax-for-rules syntax)
+  (define cached (ephemeron-value last-prepared))
+  (cond
+    [(and cached (eq? (vector-ref cached 0) syntax))
+     (values (vector-ref cached 1) (vector-ref cached 2))]
+    [else
+     (define scope (make-syntax-introducer))
+     (define prepared-syntax (scope syntax))
+     (set! last-prepared (make-ephemeron syntax (vector syntax scope prepared-syntax)))
+     (values scope prepared-syntax)]))
+
+
 (define (refactoring-rule-refactor rule syntax source)
 
   ;; Before refactoring the input syntax, we create a new scope and add it. Combined with the code in
@@ -121,8 +138,7 @@
   ;; originally from the input and were originally next to each other in the input. This allows
   ;; Resyntax to preserve any formatting and comments between those two subform when rendering the
   ;; resulting syntax replacement into a string transformation.
-  (define rule-introduction-scope (make-syntax-introducer))
-  (define prepared-syntax (rule-introduction-scope syntax))
+  (define-values (rule-introduction-scope prepared-syntax) (prepare-syntax-for-rules syntax))
 
   (option-map
    ((refactoring-rule-transformer rule) prepared-syntax)

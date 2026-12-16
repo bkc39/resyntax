@@ -9,6 +9,7 @@
          syntax-find-first
          syntax-search
          syntax-search-everything
+         syntax-for-each-subform
          syntax-traverse)
 
 
@@ -68,29 +69,51 @@
       (pattern clause.syntax-pattern (~@ . clause.directive) ...
         #:attr output-stream clause.output-stream)
       ...)
-    (let loop ([stx stx-expr.c] [root? #true])
-      (stream-lazy
-       (syntax-parse stx
-         [child
-          #:when (not (and skip-root-id root?))
-          #:with (~var matched search-case) (attribute child)
-          (attribute matched.output-stream)]
-         [(part (... ...))
-          #:cut
-          (apply stream-append
-                 (for/list ([part-stx (in-list (attribute part))])
-                   (loop part-stx #false)))]
-         [(part (... ...+) . tail-part)
-          #:cut
-          (stream-append (apply stream-append
-                                (for/list ([part-stx (in-list (attribute part))])
-                                  (loop part-stx #false)))
-                         (loop #'tail-part #false))]
-         [_ (stream)])))))
+    (define (search stx)
+      (syntax-parse stx
+        [(~var matched search-case) (attribute matched.output-stream)]
+        [_ #false]))
+    (let ([root-stx stx-expr.c])
+      (stream-lazy (search-outermost root-stx search #:skip-root? skip-root-id)))))
+
+
+;; Calls `search` on `stx` and its subforms in depth-first order. A subform it returns a stream for
+;; isn't searched any deeper. Returns all of those streams, appended.
+(define (search-outermost stx search #:skip-root? skip-root?)
+  (define matches '())
+  (let loop ([stx stx] [skip? skip-root?])
+    (define match (and (not skip?) (search stx)))
+    (if match
+        (set! matches (cons match matches))
+        (syntax-for-each-child stx (λ (child) (loop child #false)))))
+  (apply stream-append (reverse matches)))
+
+
+(define (syntax-for-each-child stx proc)
+  (let loop ([tail (syntax-e stx)])
+    (cond
+      [(pair? tail)
+       (proc (car tail))
+       (loop (cdr tail))]
+      [(syntax? tail)
+       (define tail-datum (syntax-e tail))
+       (if (or (pair? tail-datum) (null? tail-datum))
+           (loop tail-datum)
+           (proc tail))]
+      [else (void)])))
 
 
 (define (syntax-search-everything stx)
-  (stream-cons stx (syntax-search stx #:skip-root? #true [_ (syntax-search-everything this-syntax)])))
+  (define subforms '())
+  (syntax-for-each-subform stx (λ (subform) (set! subforms (cons subform subforms))))
+  (reverse subforms))
+
+
+;; Calls `proc` on `stx` and then on every syntax object nested within it, in depth-first order.
+(define (syntax-for-each-subform stx proc)
+  (let loop ([stx stx])
+    (proc stx)
+    (syntax-for-each-child stx loop)))
 
 
 (module+ test

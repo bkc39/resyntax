@@ -10,9 +10,7 @@
   [multiline-syntax? (-> any/c boolean?)]))
 
 
-(require rebellion/streaming/reducer
-         rebellion/streaming/transducer
-         resyntax/private/syntax-traversal)
+(require resyntax/private/syntax-traversal)
 
 
 (module+ test
@@ -25,18 +23,41 @@
 
 
 (define (oneline-syntax? v)
-  (and (syntax? v) (equal? (syntax-line-count v) 1)))
+  (and (syntax? v) (eq? (syntax-line-spread v) 'one)))
 
 
 (define (multiline-syntax? v)
-  (and (syntax? v) (> (syntax-line-count v) 1)))
+  (and (syntax? v) (eq? (syntax-line-spread v) 'many)))
 
 
-(define (syntax-line-count stx)
-  (transduce (syntax-search stx [:atom])
-             (mapping syntax-line)
-             (deduplicating)
-             #:into into-count))
+(define no-line (string->uninterned-symbol "no-line"))
+
+
+;; Whether the atoms in `stx` are on one line, on many lines, or nonexistent ('none). Stops at the
+;; first atom that's on a different line from the atoms before it.
+(define (syntax-line-spread stx)
+  (let/ec return
+    (define seen-line no-line)
+    (syntax-for-each-subform
+     stx
+     (λ (subform)
+       (when (syntax-atom? subform)
+         (define line (syntax-line subform))
+         (cond
+           [(eq? seen-line no-line) (set! seen-line line)]
+           [(not (equal? seen-line line)) (return 'many)]))))
+    (if (eq? seen-line no-line) 'none 'one)))
+
+
+(define (syntax-atom? stx)
+  (define datum (syntax-e stx))
+  (or (symbol? datum)
+      (number? datum)
+      (string? datum)
+      (boolean? datum)
+      (regexp? datum)
+      (byte-regexp? datum)
+      (keyword? datum)))
 
 
 (module+ test

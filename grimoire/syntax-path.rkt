@@ -7,7 +7,9 @@
 (provide
  (contract-out
   [syntax-path? (-> any/c boolean?)]
-  [syntax-path<=> (comparator/c syntax-path?)]
+  ;; Not (comparator/c syntax-path?): sorted maps keyed by paths compare millions of them, and that
+  ;; contract would check each comparison.
+  [syntax-path<=> comparator?]
   [root-syntax-path? (-> any/c boolean?)]
   [child-syntax-path? (-> any/c boolean?)]
   [root-syntax-path syntax-path?]
@@ -1428,5 +1430,21 @@
 
 
 (define syntax-path<=>
-  (comparator-map (lexicographic-comparator natural<=>) syntax-path-elements
-                  #:name 'syntax-path<=>))
+  (make-comparator
+   (λ (left-path right-path)
+     (define left (syntax-path-elements left-path))
+     (define right (syntax-path-elements right-path))
+     (define left-size (treelist-length left))
+     (define right-size (treelist-length right))
+     (let loop ([i 0])
+       (cond
+         [(= i left-size) (if (= i right-size) equivalent lesser)]
+         [(= i right-size) greater]
+         [else
+          (define left-element (treelist-ref left i))
+          (define right-element (treelist-ref right i))
+          (cond
+            [(< left-element right-element) lesser]
+            [(> left-element right-element) greater]
+            [else (loop (add1 i))])])))
+   #:name 'syntax-path<=>))

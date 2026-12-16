@@ -38,24 +38,14 @@
 ;; - A list of syntax objects and/or pairs
 ;; - Pairs can contain syntax objects or lists of syntax objects
 ;; We extract all identifiers from it recursively and label them with the given phase
-(define (origin-property-identifiers stx phase)
-  (define origin (syntax-property stx 'origin))
-  
-  (define (extract-ids obj)
+;; and add them to the front of `ids`.
+(define (add-origin-property-identifiers stx phase ids)
+  (let loop ([obj (syntax-property stx 'origin)] [ids ids])
     (cond
-      [(not obj) (stream)]
-      [(identifier? obj) 
-       ;; Add the phase property to the identifier so it matches correctly
-       (stream (syntax-property obj 'phase phase))]
-      [(syntax? obj) (stream)]  ; syntax but not identifier
-      [(pair? obj)
-       (stream-append (extract-ids (car obj))
-                      (extract-ids (cdr obj)))]
-      [(list? obj)
-       (apply stream-append (map extract-ids obj))]
-      [else (stream)]))
-  
-  (extract-ids origin))
+      ;; Add the phase property to the identifier so it matches correctly
+      [(identifier? obj) (cons (syntax-property obj 'phase phase) ids)]
+      [(pair? obj) (loop (cdr obj) (loop (car obj) ids))]
+      [else ids])))
 
 
 ;; Find all identifier usage sites (not binding sites)
@@ -66,9 +56,9 @@
     
     ;; Collect identifiers from origin properties of all syntax objects
     (define origin-ids
-      (apply stream-append
-             (for/list ([stx-node (in-stream (syntax-search-everything expanded-stx))])
-               (origin-property-identifiers stx-node phase))))
+      (for/fold ([ids '()])
+                ([stx-node (in-list (syntax-search-everything expanded-stx))])
+        (add-origin-property-identifiers stx-node phase ids)))
     
     ;; Collect identifiers from the expanded syntax tree
     (define expanded-ids
@@ -135,10 +125,10 @@
   ;; Create expanded-id-table with all bound identifiers initialized to empty usage lists
   (define table (fully-expanded-syntax-id-table labeled-stx))
   
-  ;; For each usage, look up its binding within the same phase and add it to the usage list. Setting
-  ;; an existing key keeps the original key, so the table's keys are always the binding identifiers.
+  ;; For each usage, find its binding within the same phase and add it to the usage list
   (for ([used-id (in-stream (usage-site-identifiers labeled-stx))])
-    (define used-expanded-id (expanded-identifier used-id (syntax-property used-id 'phase)))
+    (define used-phase (syntax-property used-id 'phase))
+    (define used-expanded-id (expanded-identifier used-id used-phase))
     (define current-usages (expanded-id-table-ref table used-expanded-id #false))
     (when current-usages
       (expanded-id-table-set! table used-expanded-id (cons used-id current-usages))))
