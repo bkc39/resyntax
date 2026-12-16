@@ -56,7 +56,6 @@
       (string? datum)
       (boolean? datum)
       (regexp? datum)
-      (byte-regexp? datum)
       (keyword? datum)))
 
 
@@ -79,4 +78,8 @@
                                       c)))
     (check-true (multiline-syntax? #'(1
                                       2
-                                      3)))))
+                                      3)))
+    (check-true (multiline-syntax? #'(a
+                                      #rx"b")))
+    (check-false (multiline-syntax? #'(a
+                                       #rx#"b")))))

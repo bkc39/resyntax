@@ -46,7 +46,7 @@
 ;@----------------------------------------------------------------------------------------------------
 
 
-(struct task (path lines cache-key))
+(struct task (path lines))
 
 
 ;; Returns what to print for each file, in order by path.
@@ -64,15 +64,19 @@
                               #:suite-module suite-module
                               #:configuration (list suite-module suite-name rule-name timeout-ms))))
 
+  ;; False if there's no cache or the file has been deleted.
+  (define (cache-key t)
+    (with-handlers ([exn:fail:filesystem? (λ (_) #false)])
+      (and cache (analysis-cache-key cache (task-path t) (task-lines t)))))
+
   (define tasks
     (for/list ([(source ranges) (in-hash sources)])
-      (define path (source-path source))
-      (define lines (line-ranges->datum ranges))
-      (task path lines (and cache (analysis-cache-key cache path lines)))))
+      (task (source-path source) (line-ranges->datum ranges))))
 
   (define cached-outputs
     (for*/hash ([t (in-list tasks)]
-                [entry (in-value (and cache (analysis-cache-ref cache (task-cache-key t))))]
+                [key (in-value (cache-key t))]
+                [entry (in-value (and key (analysis-cache-ref cache key)))]
                 #:when entry)
       (match-define (list output log) entry)
       (write-string log (current-error-port))
@@ -101,13 +105,16 @@
           (symbol->string suite-name)
           (if rule-name (symbol->string rule-name) "")
           (number->string timeout-ms)))
-  (define outputs
-    (for/fold ([outputs cached-outputs])
-              ([reply (in-list (run-tasks remaining-tasks worker-arguments #:job-count job-count))])
-      (match-define (list t output log) reply)
-      (when (and cache (not (had-problem? log)))
-        (analysis-cache-set! cache (task-cache-key t) (list output (without-progress log))))
-      (hash-set outputs (task-path t) output)))
+  (define outputs (hash-copy cached-outputs))
+  (run-tasks remaining-tasks
+             worker-arguments
+             #:job-count job-count
+             #:cache-key cache-key
+             #:handle-reply (λ (t key output log)
+                              (write-string log (current-error-port))
+                              (when (and key (not (had-problem? log)))
+                                (analysis-cache-set! cache key (list output (without-progress log))))
+                              (hash-set! outputs (task-path t) output)))
 
   (for/list ([path (in-list (sort (hash-keys outputs) path<?))])
     (hash-ref outputs path)))
@@ -138,7 +145,8 @@
 ;; Compilation errors aren't raised because analyzing the file reports them.
 (define (compile-files paths #:job-count job-count)
   (parameterize ([current-output-port (current-error-port)]
-                 [current-input-port (open-input-string "")])
+                 [current-input-port (open-input-string "")]
+                 [current-subprocess-custodian-mode 'kill])
     (apply system*
            (find-exe)
            "-l-"
@@ -150,8 +158,13 @@
   (void))
 
 
-;; Returns a list of the task, the output, and the log for each task.
-(define (run-tasks tasks worker-arguments #:job-count job-count)
+;; Calls `handle-reply` with each task, its cache key, its output, and its log. The cache key is false if
+;; the file changed while it was being analyzed.
+(define (run-tasks tasks
+                   worker-arguments
+                   #:job-count job-count
+                   #:cache-key cache-key
+                   #:handle-reply handle-reply)
   (define queue (make-async-channel))
   (define replies (make-async-channel))
   (for ([t (in-list tasks)])
@@ -163,17 +176,15 @@
      (parameterize ([current-custodian custodian]
                     [current-subprocess-custodian-mode 'kill])
        (for ([_ (in-range (min job-count (length tasks)))])
-         (thread (λ () (run-worker queue replies worker-arguments)))))
-     (for/list ([_ (in-list tasks)])
+         (thread (λ () (run-worker queue replies worker-arguments #:cache-key cache-key)))))
+     (for ([_ (in-list tasks)])
        (match (async-channel-get replies)
-         [(list t output log)
-          (write-string log (current-error-port))
-          (list t output log)]
-         [(? exn? e) (raise e)])))
+         [(? exn? e) (raise e)]
+         [reply (apply handle-reply reply)])))
    (λ () (custodian-shutdown-all custodian))))
 
 
-(define (run-worker queue replies worker-arguments)
+(define (run-worker queue replies worker-arguments #:cache-key cache-key)
   (with-handlers ([exn:fail? (λ (e) (async-channel-put replies e))])
     (define-values (process from-worker to-worker worker-errors)
       (apply subprocess
@@ -190,7 +201,8 @@
     (let loop ()
       (define t (async-channel-try-get queue))
       (when t
-        (match-define (task path lines _) t)
+        (match-define (task path lines) t)
+        (define key (cache-key t))
         (writeln (list (path->string path) lines) to-worker)
         (flush-output to-worker)
         (define reply (read-reply from-worker))
@@ -200,14 +212,15 @@
                             "the process analyzing ~a exited with status ~a"
                             path
                             (subprocess-status process)))
-        (async-channel-put replies (cons t reply))
+        (async-channel-put replies (list* t (and (equal? (cache-key t) key) key) reply))
         (loop)))
     (close-output-port to-worker)))
 
 
 (define (read-reply in)
   (if (regexp-match? (regexp-quote reply-marker) in 0 #false (current-error-port))
-      (read in)
+      (begin0 (read in)
+        (read-line in))
       eof))
 
 
@@ -227,7 +240,8 @@
   (define (analyze directory
                    names
                    #:cache-directory [cache-directory #false]
-                   #:compile? [compile? #false])
+                   #:compile? [compile? #false]
+                   #:job-count [job-count 2])
     (define errors (open-output-string))
     (define outputs
       (parameterize ([current-error-port errors])
@@ -237,7 +251,7 @@
                               #:suite-name 'default-recommendations
                               #:rule-name 'nested-and-to-flat-and
                               #:timeout-ms 10000
-                              #:job-count 2
+                              #:job-count job-count
                               #:cache-directory cache-directory
                               #:compile-first? compile?)))
     (values outputs (get-output-string errors)))
@@ -302,6 +316,39 @@
            (analyze directory '("a.rkt") #:cache-directory cache-directory #:compile? #true))
          (check-equal? outputs '(""))
          (check-true (string-contains? log "encountered an error during initial analysis"))))))
+
+  ;; A module that replaces the code in another file, or in its own, when it's expanded.
+  (define (code-that-writes path code)
+    (format "#lang racket/base\n~s\n~s\n; ~a\n"
+            '(require (for-syntax racket/base))
+            `(begin-for-syntax
+               (with-output-to-file ,(path->string path) #:exists 'truncate (λ () (display ,code))))
+            (make-string 100 #\x)))
+
+  (test-case "a file that changes before it's analyzed is cached with its new code"
+    (call-with-files
+     (hash "a.rkt" nested-and)
+     (λ (directory)
+       (define target (build-path directory "a.rkt"))
+       (define cache-directory (build-path directory "cache"))
+       (display-to-file (code-that-writes target flat-and) (build-path directory "first.rkt"))
+       (analyze directory '("first.rkt" "a.rkt") #:cache-directory cache-directory #:job-count 1)
+       (check-equal? (file->string target) flat-and)
+       (display-to-file nested-and target #:exists 'truncate)
+       (define-values (outputs log) (analyze directory '("a.rkt") #:cache-directory cache-directory))
+       (check-match outputs (list (pregexp "nested-and-to-flat-and"))))))
+
+  (test-case "a file that changes while it's analyzed isn't cached"
+    (call-with-files
+     (hash)
+     (λ (directory)
+       (define target (build-path directory "a.rkt"))
+       (define cache-directory (build-path directory "cache"))
+       (display-to-file (code-that-writes target flat-and) target)
+       (analyze directory '("a.rkt") #:cache-directory cache-directory)
+       (check-equal? (file->string target) flat-and)
+       (check-false (for/or ([path (in-directory cache-directory)])
+                      (file-exists? path))))))
 
   (test-case "warnings about unchanged files are printed again"
     (call-with-files

@@ -78,9 +78,10 @@ The following flags make analysis faster. They can't be combined with
   process.}
 
  @item{@exec{--cache} @nonterm{directory-path} --- Remember results in this directory. A file is
-  skipped, and its earlier results are printed again, if its text, the lines to analyze, the
-  refactoring suite, and Resyntax itself are all unchanged. Changes to the modules that the file
-  requires are @emph{not} noticed, so automated checks that must be complete shouldn't use this flag.
+  skipped, and its earlier results and warnings are printed again, if its text, the lines to analyze,
+  the refactoring suite, and Resyntax itself are all unchanged. Changes to the modules that the file
+  requires are @emph{not} noticed, and neither are changes to modules that the suite requires, unless
+  it requires them by relative path. Automated checks that must be complete shouldn't use this flag.
   Checkouts of the same repository can share a cache, as long as @exec{resyntax} is run from the same
   place in each.}
 
