@@ -1,10 +1,10 @@
 #lang racket/base
 
 
-(require fancy-app
+(require compiler/cm
+         fancy-app
          json
          racket/cmdline
-         racket/format
          racket/logging
          racket/match
          racket/path
@@ -25,11 +25,11 @@
          resyntax/base
          resyntax/default-recommendations
          resyntax/grimoire/source-group
+         resyntax/private/analysis-cache
          resyntax/private/github
+         resyntax/private/parallel-analysis
          resyntax/private/refactoring-result
-         resyntax/grimoire/source
-         resyntax/private/string-indent
-         resyntax/private/syntax-replacement)
+         resyntax/private/result-display)
 
 
 (module+ test
@@ -42,7 +42,18 @@
 
 (define-enum-type resyntax-output-format (plain-text github-pull-request-review git-commit-message json))
 (define-enum-type resyntax-fix-method (modify-files create-multiple-git-commits))
-(define-record-type resyntax-analyze-options (targets suite output-format output-destination analyzer-timeout-ms))
+(define-record-type resyntax-analyze-options
+  (targets
+   suite
+   suite-module
+   suite-name
+   selected-rule
+   output-format
+   output-destination
+   analyzer-timeout-ms
+   job-count
+   cache-directory
+   compile-first?))
 
 
 (define-record-type resyntax-fix-options
@@ -62,11 +73,15 @@
 
 (define (resyntax-analyze-parse-command-line)
   (define targets (make-vector-builder))
-  (define suite default-recommendations)
+  (define suite-module 'resyntax/default-recommendations)
+  (define suite-name 'default-recommendations)
   (define selected-rule #false)
   (define output-format plain-text)
   (define output-destination 'console)
   (define analyzer-timeout-ms 10000)
+  (define job-count 1)
+  (define cache-directory #false)
+  (define compile-first? #false)
 
   (command-line
    #:program "resyntax analyze"
@@ -100,11 +115,10 @@ changed relative to baseref are analyzed."
 
    ("--refactoring-suite"
     modpath
-    suite-name
+    suite-name-string
     "The refactoring suite to analyze code with."
-    (define parsed-modpath (read (open-input-string modpath)))
-    (define parsed-suite-name (read (open-input-string suite-name)))
-    (set! suite (dynamic-require parsed-modpath parsed-suite-name)))
+    (set! suite-module (read (open-input-string modpath)))
+    (set! suite-name (read (open-input-string suite-name-string))))
 
    ("--refactoring-rule"
     rule-name
@@ -117,6 +131,25 @@ changed relative to baseref are analyzed."
     "The timeout in milliseconds for expansion analyzers. Defaults to 10000 (10 seconds)."
     (set! analyzer-timeout-ms (string->number timeout-ms)))
 
+   ("--jobs"
+    jobs
+    "The number of files to analyze at the same time, each in its own process. Defaults to 1."
+    (define parsed-jobs (string->number jobs))
+    (unless (exact-positive-integer? parsed-jobs)
+      (raise-user-error 'resyntax "--jobs must be a positive integer, given: ~a" jobs))
+    (set! job-count parsed-jobs))
+
+   ("--cache"
+    dirpath
+    "A directory to remember results in. Files that haven't changed since they were last analyzed are \
+skipped, and their earlier results are printed again."
+    (set! cache-directory (simple-form-path dirpath)))
+
+   ("--make"
+    "Compile the refactoring suite and the files with raco make before analyzing them. Analysis is much \
+slower when the modules that a file requires aren't compiled."
+    (set! compile-first? #true))
+
    ("--output-to-file"
     outputpath
     "Store results in a file instead of printing them to the console."
@@ -127,21 +160,51 @@ changed relative to baseref are analyzed."
 determined by the GITHUB_REPOSITORY and GITHUB_REF environment variables."
     (set! output-format github-pull-request-review)))
 
-  (when selected-rule
-    (define filtered-suite
-      (refactoring-suite
-       #:name (object-name suite)
-       #:rules (for/list ([rule (in-list (refactoring-suite-rules suite))]
-                          #:when (equal? (object-name rule) selected-rule))
-                 rule)))
-    (set! suite filtered-suite))
-  
-  (resyntax-analyze-options
-   #:targets (build-vector targets)
-   #:suite suite
-   #:output-format output-format
-   #:output-destination output-destination
-   #:analyzer-timeout-ms analyzer-timeout-ms))
+  (when compile-first?
+    (compile-suite suite-module))
+  (define suite (dynamic-require suite-module suite-name))
+  (define filtered-suite
+    (if selected-rule
+        (refactoring-suite
+         #:name (object-name suite)
+         #:rules (for/list ([rule (in-list (refactoring-suite-rules suite))]
+                            #:when (equal? (object-name rule) selected-rule))
+                   rule))
+        suite))
+
+  (define options
+    (resyntax-analyze-options
+     #:targets (build-vector targets)
+     #:suite filtered-suite
+     #:suite-module suite-module
+     #:suite-name suite-name
+     #:selected-rule selected-rule
+     #:output-format output-format
+     #:output-destination output-destination
+     #:analyzer-timeout-ms analyzer-timeout-ms
+     #:job-count job-count
+     #:cache-directory cache-directory
+     #:compile-first? compile-first?))
+  (when (and (resyntax-analyze-options-use-processes? options)
+             (equal? output-format github-pull-request-review))
+    (raise-user-error
+     'resyntax
+     "--output-as-github-review can't be combined with --jobs, --cache, or --make"))
+  options)
+
+
+;; A suite's old bytecode is loaded even if Resyntax has changed since it was compiled, in which case the
+;; suite's rules and analyzers may fail in confusing ways.
+(define (compile-suite suite-module)
+  (define file (module-path-file suite-module))
+  (when file
+    (managed-compile-zo file)))
+
+
+(define (resyntax-analyze-options-use-processes? options)
+  (or (> (resyntax-analyze-options-job-count options) 1)
+      (resyntax-analyze-options-compile-first? options)
+      (path? (resyntax-analyze-options-cache-directory options))))
 
 
 (define (resyntax-fix-parse-command-line)
@@ -291,6 +354,22 @@ For help on these, use 'analyze --help' or 'fix --help'."
   (define options (resyntax-analyze-parse-command-line))
   (define target-group (source-group-union-all (resyntax-analyze-options-targets options)))
   (define sources (source-group-resolve target-group))
+  (define display-results
+    (if (resyntax-analyze-options-use-processes? options)
+        (analyze-for-display/processes sources options)
+        (analyze-for-display sources options)))
+
+  (match (resyntax-analyze-options-output-destination options)
+    ['console
+     (displayln "resyntax: --- displaying results ---")
+     (display-results)]
+    [(? path? output-path)
+     (displayln "resyntax: --- writing results to file ---")
+     (with-output-to-file output-path display-results #:mode 'text)]))
+
+
+;; Analyzes the sources, and returns a procedure that displays the results.
+(define (analyze-for-display sources options)
   (define analysis
     (resyntax-analyze-all sources
                           #:suite (resyntax-analyze-options-suite options)
@@ -301,34 +380,25 @@ For help on these, use 'analyze --help' or 'fix --help'."
                (append-mapping in-hash-values)
                (append-mapping refactoring-result-set-results)
                #:into into-list))
-
-  (define (display-results)
+  (λ ()
     (match (resyntax-analyze-options-output-format options)
-      [(== plain-text)
-       (for ([result (in-list results)])
-         (define path
-           (source-path
-            (syntax-replacement-source (refactoring-result-syntax-replacement result))))
-         (define line (refactoring-result-original-line result))
-         (define column (refactoring-result-original-column result))
-         (printf "resyntax: ~a:~a:~a [~a]\n" path line column (refactoring-result-rule-name result))
-         (printf "\n\n~a\n" (string-indent (refactoring-result-message result) #:amount 2))
-         (define old-code (refactoring-result-original-code result))
-         (define new-code (refactoring-result-new-code result))
-         (printf "\n\n~a\n\n\n~a\n\n\n"
-                 (string-indent (~a old-code) #:amount 2)
-                 (string-indent (~a new-code) #:amount 2)))]
+      [(== plain-text) (for-each display-refactoring-result results)]
       [(== github-pull-request-review)
        (define req (refactoring-results->github-review results #:file-count (hash-count sources)))
-       (write-json (github-review-request-jsexpr req))]))
+       (write-json (github-review-request-jsexpr req))])))
 
-  (match (resyntax-analyze-options-output-destination options)
-    ['console
-     (displayln "resyntax: --- displaying results ---")
-     (display-results)]
-    [(? path? output-path)
-     (displayln "resyntax: --- writing results to file ---")
-     (with-output-to-file output-path display-results #:mode 'text)]))
+
+(define (analyze-for-display/processes sources options)
+  (define outputs
+    (analyze-in-processes sources
+                          #:suite-module (resyntax-analyze-options-suite-module options)
+                          #:suite-name (resyntax-analyze-options-suite-name options)
+                          #:rule-name (resyntax-analyze-options-selected-rule options)
+                          #:timeout-ms (resyntax-analyze-options-analyzer-timeout-ms options)
+                          #:job-count (resyntax-analyze-options-job-count options)
+                          #:cache-directory (resyntax-analyze-options-cache-directory options)
+                          #:compile-first? (resyntax-analyze-options-compile-first? options)))
+  (λ () (for-each write-string outputs)))
 
 
 (define (resyntax-fix-run)
@@ -462,7 +532,14 @@ For help on these, use 'analyze --help' or 'fix --help'."
       (check-equal? (resyntax-analyze-options-suite options) default-recommendations)
       (check-equal? (resyntax-analyze-options-output-format options) plain-text)
       (check-equal? (resyntax-analyze-options-output-destination options) 'console)
-      (check-equal? (resyntax-analyze-options-analyzer-timeout-ms options) 10000))
+      (check-equal? (resyntax-analyze-options-analyzer-timeout-ms options) 10000)
+      (check-equal? (resyntax-analyze-options-suite-module options)
+                    'resyntax/default-recommendations)
+      (check-equal? (resyntax-analyze-options-suite-name options) 'default-recommendations)
+      (check-equal? (resyntax-analyze-options-selected-rule options) #false)
+      (check-equal? (resyntax-analyze-options-job-count options) 1)
+      (check-equal? (resyntax-analyze-options-cache-directory options) #false)
+      (check-equal? (resyntax-analyze-options-compile-first? options) #false))
 
     (test-case "targets"
       (define options
@@ -494,7 +571,74 @@ For help on these, use 'analyze --help' or 'fix --help'."
     (test-case "--refactoring-rule"
       (define options (parse-analyze-command-line "--refactoring-rule" "nested-and-to-flat-and"))
       (check-equal? (suite-rule-names (resyntax-analyze-options-suite options))
-                    (list 'nested-and-to-flat-and))))
+                    (list 'nested-and-to-flat-and))
+      (check-equal? (resyntax-analyze-options-selected-rule options) 'nested-and-to-flat-and))
+
+    (test-case "--refactoring-suite"
+      (define options
+        (parse-analyze-command-line "--refactoring-suite"
+                                    "resyntax/default-recommendations/boolean-shortcuts"
+                                    "boolean-shortcuts"))
+      (check-equal? (resyntax-analyze-options-suite-module options)
+                    'resyntax/default-recommendations/boolean-shortcuts)
+      (check-equal? (resyntax-analyze-options-suite-name options) 'boolean-shortcuts)
+      (check-equal? (resyntax-analyze-options-suite options)
+                    (dynamic-require 'resyntax/default-recommendations/boolean-shortcuts
+                                     'boolean-shortcuts)))
+
+    (test-case "--jobs, --cache, and --make"
+      (define options
+        (parse-analyze-command-line "--jobs" "4" "--cache" "some/cache" "--make"))
+      (check-equal? (resyntax-analyze-options-job-count options) 4)
+      (check-equal? (resyntax-analyze-options-cache-directory options)
+                    (simple-form-path "some/cache"))
+      (check-true (resyntax-analyze-options-compile-first? options))
+      (check-exn exn:fail:user? (λ () (parse-analyze-command-line "--jobs" "0")))
+      (check-exn exn:fail:user? (λ () (parse-analyze-command-line "--jobs" "many")))
+      (check-exn exn:fail:user?
+                 (λ () (parse-analyze-command-line "--jobs" "2" "--output-as-github-review")))))
+
+  (test-case "resyntax analyze displays the same results with and without processes"
+    (define test-dir (make-temporary-directory "resyntax-test-~a"))
+    (define test-file (build-path test-dir "test.rkt"))
+    (display-to-file "#lang racket/base\n(define (f a b c)\n  (and a (and b c)))\n" test-file)
+    (define (run . extra-args)
+      (with-output-to-string
+        (λ ()
+          (parameterize ([current-command-line-arguments
+                          (list->vector (list* "--file"
+                                               (path->string test-file)
+                                               "--refactoring-rule"
+                                               "nested-and-to-flat-and"
+                                               extra-args))]
+                         [current-error-port (open-output-nowhere)])
+            (resyntax-analyze-run)))))
+    (define output (run))
+    (check-regexp-match "nested-and-to-flat-and" output)
+    (check-equal? (run "--jobs" "2") output)
+    (delete-directory/files test-dir))
+
+  (test-case "suites are recompiled when a module they require changes"
+    (define test-dir (make-temporary-directory "resyntax-test-~a"))
+    (define suite-file (build-path test-dir "suite.rkt"))
+    (define macro-file (build-path test-dir "macro.rkt"))
+    (define (write-macro! result)
+      (with-output-to-file macro-file #:exists 'truncate
+        (λ ()
+          (printf "#lang racket/base\n(provide m)\n(define-syntax-rule (m) '~a)\n" result))))
+    (display-to-file "#lang racket/base\n(require \"macro.rkt\")\n(provide suite)\n(define suite (m))\n"
+                     suite-file)
+    (write-macro! 'old)
+    (parameterize ([current-namespace (make-base-empty-namespace)])
+      (managed-compile-zo suite-file))
+    (for ([path (in-directory test-dir)]
+          #:when (file-exists? path))
+      (file-or-directory-modify-seconds path (- (current-seconds) 10)))
+    (write-macro! 'new)
+    (parameterize ([current-namespace (make-base-empty-namespace)])
+      (compile-suite `(file ,(path->string suite-file)))
+      (check-equal? (dynamic-require suite-file 'suite) 'new))
+    (delete-directory/files test-dir))
 
   (test-case "resyntax fix command line parsing"
 

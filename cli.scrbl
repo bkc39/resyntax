@@ -68,6 +68,26 @@ number of times:
   suites can be created with @racket[define-refactoring-suite].}]
 
 
+The following flags make analysis faster. They can't be combined with
+@exec{--output-as-github-review}.
+
+
+@itemlist[
+
+ @item{@exec{--jobs} @nonterm{n} --- Analyze up to @nonterm{n} files at the same time, each in its own
+  process.}
+
+ @item{@exec{--cache} @nonterm{directory-path} --- Remember results in this directory. A file is
+  skipped, and its earlier results are printed again, if its text, the lines to analyze, the
+  refactoring suite, and Resyntax itself are all unchanged. Changes to the modules that the file
+  requires are @emph{not} noticed, so automated checks that must be complete shouldn't use this flag.
+  Checkouts of the same repository can share a cache, as long as @exec{resyntax} is run from the same
+  place in each.}
+
+ @item{@exec{--make} --- Compile the refactoring suite and the files with @exec{raco make} first.
+  Analyzing a file expands it, which is much slower if the modules it requires aren't compiled.}]
+
+
 @section{Running @exec{resyntax fix}}
 
 
