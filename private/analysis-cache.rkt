@@ -3,9 +3,9 @@
 
 ;; Remembers what was printed about a file, so that `resyntax analyze --cache` can skip files that
 ;; haven't changed. An entry's key covers the file's text, the lines analyzed, and the code of
-;; Resyntax and of the refactoring suite, including the modules that the suite requires by relative path.
-;; It doesn't cover the modules that the file requires, so an entry stays valid when a macro that the
-;; file uses changes.
+;; Resyntax and of the refactoring suite, including the modules that the suite requires by relative path
+;; or from its own directory. It doesn't cover the modules that the file requires, so an entry stays
+;; valid when a macro that the file uses changes.
 
 
 (require racket/contract/base)
@@ -122,19 +122,24 @@
     path))
 
 
-;; The suite's file, and every file it reaches through requires of relative paths.
+;; The suite's file, and every file it reaches through requires of relative paths or of files in its own
+;; directory or below.
 (define (suite-source-files suite-file)
+  (define directory (path->string (path-only (simplify-path suite-file))))
   (define files
     (let loop ([path (simplify-path suite-file)] [seen (hash)])
       (for*/fold ([seen (hash-set seen path #true)])
                  ([phase-imports (in-list (module->imports path))]
-                  [import (in-list (rest phase-imports))]
-                  #:when (relative-import? import))
-        (define import-file
-          (simplify-path (resolved-module-file (resolve-module-path-index import path))))
-        (if (hash-has-key? seen import-file)
-            seen
-            (loop import-file seen)))))
+                  [import (in-list (rest phase-imports))])
+        (define import-file (resolved-module-file (resolve-module-path-index import path)))
+        (define suite-import
+          (and import-file
+               (let ([file (simplify-path import-file)])
+                 (and (or (relative-import? import) (string-prefix? (path->string file) directory))
+                      file))))
+        (if (and suite-import (not (hash-has-key? seen suite-import)))
+            (loop suite-import seen)
+            seen))))
   (sort (hash-keys files) path<?))
 
 
@@ -219,13 +224,19 @@
     (make-directory* (build-path directory "lint"))
     (define suite-file (build-path directory "lint" "suite.rkt"))
     (define rules-file (build-path directory "lint" "rules.rkt"))
+    (define more-rules-file (build-path directory "lint" "more-rules.rkt"))
     (define other-rules-file (build-path directory "other-rules.rkt"))
     (display-to-file
-     "#lang racket/base\n(require \"rules.rkt\" (submod \"../other-rules.rkt\" m) racket/list)\n"
+     (format "#lang racket/base\n~s\n"
+             `(require "rules.rkt"
+                       (file ,(path->string more-rules-file))
+                       (submod "../other-rules.rkt" m)
+                       racket/list))
      suite-file)
     (display-to-file "#lang racket/base\n(module+ test (require (submod \"..\")))\n" rules-file)
+    (display-to-file "#lang racket/base\n" more-rules-file)
     (display-to-file "#lang racket/base\n(module m racket/base)\n" other-rules-file)
     (dynamic-require suite-file #false)
     (check-equal? (suite-source-files suite-file)
-                  (sort (list rules-file suite-file other-rules-file) path<?))
+                  (sort (list rules-file more-rules-file suite-file other-rules-file) path<?))
     (delete-directory/files directory)))
