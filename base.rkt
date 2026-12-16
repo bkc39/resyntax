@@ -26,11 +26,10 @@
   [refactoring-suite-analyzers (-> refactoring-suite? (set/c expansion-analyzer?))]))
 
 
+;; This has no contract because it's called for every rule on every form in a file, which makes it by far
+;; the most frequently called function in Resyntax.
 (module+ private
-  (provide
-   (contract-out
-    [refactoring-rule-refactor
-     (-> refactoring-rule? syntax? source? (option/c syntax-replacement?))])))
+  (provide refactoring-rule-refactor))
 
 
 (require (for-syntax racket/base
@@ -38,6 +37,7 @@
                      racket/syntax
                      resyntax/private/more-syntax-parse-classes)
          racket/list
+         racket/match
          racket/sequence
          racket/set
          rebellion/base/immutable-string
@@ -130,6 +130,7 @@
      (values scope prepared-syntax)]))
 
 
+;; Returns an option of a syntax replacement.
 (define (refactoring-rule-refactor rule syntax source)
 
   ;; Before refactoring the input syntax, we create a new scope and add it. Combined with the code in
@@ -140,15 +141,16 @@
   ;; resulting syntax replacement into a string transformation.
   (define-values (rule-introduction-scope prepared-syntax) (prepare-syntax-for-rules syntax))
 
-  (option-map
-   ((refactoring-rule-transformer rule) prepared-syntax)
-   (λ (new-syntax)
-     (syntax-replacement
-      #:source source
-      #:original-syntax syntax
-      #:new-syntax (rule-introduction-scope new-syntax)
-      #:introduction-scope rule-introduction-scope
-      #:uses-universal-tagged-syntax? (refactoring-rule-uses-universal-tagged-syntax? rule)))))
+  (match ((refactoring-rule-transformer rule) prepared-syntax)
+    [(? absent?) absent]
+    [(present new-syntax)
+     (present
+      (syntax-replacement
+       #:source source
+       #:original-syntax syntax
+       #:new-syntax (rule-introduction-scope new-syntax)
+       #:introduction-scope rule-introduction-scope
+       #:uses-universal-tagged-syntax? (refactoring-rule-uses-universal-tagged-syntax? rule)))]))
 
 
 (define-syntax-parse-rule

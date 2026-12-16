@@ -11,15 +11,11 @@
   [syntax-movement-table (-> syntax? immutable-sorted-map?)]))
 
 
-(require racket/stream
-         rebellion/collection/entry
-         rebellion/collection/sorted-map
+(require rebellion/collection/sorted-map
          rebellion/collection/sorted-set
-         rebellion/streaming/transducer
          resyntax/private/syntax-neighbors
          resyntax/grimoire/syntax-path
-         resyntax/private/syntax-traversal
-         syntax/parse)
+         resyntax/private/syntax-traversal)
 
 
 (module+ test
@@ -40,19 +36,25 @@
 ; sorted sets of syntax paths.
 (define (syntax-movement-table result-stx)
   
-  (define (search parent-stx [include-self? #true])
-    (syntax-search parent-stx
-      [child
-       #:do [(define child-stx (attribute child))]
-       #:when (syntax-original-path child-stx)
-       #:when (or include-self? (not (equal? child-stx parent-stx)))
-       (stream-cons child-stx (search child-stx #false))]))
-
-  (transduce (search (syntax-label-paths result-stx 'final-syntax-path))
-             (bisecting syntax-original-path
-                        (λ (stx) (syntax-property stx 'final-syntax-path)))
-             (grouping (into-sorted-set syntax-path<=>))
-             #:into (into-sorted-map syntax-path<=>)))
+  (define final-paths-by-original-path (make-hash))
+  (syntax-for-each-subform
+   (syntax-label-paths result-stx 'final-syntax-path)
+   (λ (stx)
+     (define original-path (syntax-original-path stx))
+     (when original-path
+       (hash-update! final-paths-by-original-path
+                     original-path
+                     (λ (final-paths) (cons (syntax-property stx 'final-syntax-path) final-paths))
+                     '()))))
+  (define no-paths (sorted-set #:comparator syntax-path<=>))
+  (apply sorted-map
+         #:key-comparator syntax-path<=>
+         (for*/list ([(original-path final-paths) (in-hash final-paths-by-original-path)]
+                     [final-path-set (in-value (for/fold ([path-set no-paths])
+                                                         ([final-path (in-list final-paths)])
+                                                 (sorted-set-add path-set final-path)))]
+                     [key-or-value (in-list (list original-path final-path-set))])
+           key-or-value)))
 
 
 (module+ test

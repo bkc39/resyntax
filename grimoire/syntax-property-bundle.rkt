@@ -56,54 +56,73 @@
   #:constructor-name constructor:syntax-property-bundle
   #:transparent)
 
+;; Analyzers make one of these for nearly every expression in a module, so the guard is written by hand
+;; instead of with struct-guard/c, which is much slower.
 (struct syntax-property-entry (path key value)
-  #:guard (struct-guard/c syntax-path? interned-symbol? any/c)
+  #:guard
+  (λ (path key value name)
+    (unless (syntax-path? path)
+      (raise-argument-error name "syntax-path?" 0 path key value))
+    (unless (interned-symbol? key)
+      (raise-argument-error name "interned-symbol?" 1 path key value))
+    (values path key value))
   #:transparent)
 
 
-(define empty-property-map (sorted-map #:key-comparator syntax-path<=>))
+;; Properties are collected in a hash and sorted once at the end, which is much faster than keeping a map
+;; sorted along the way.
+(define (property-hash->bundle prop-hash)
+  (constructor:syntax-property-bundle
+   (apply sorted-map
+          #:key-comparator syntax-path<=>
+          (for*/list ([(path props) (in-hash prop-hash)]
+                      [key-or-value (in-list (list path props))])
+            key-or-value))))
+
+
+(define (property-hash-add prop-hash prop-entry)
+  (match-define (syntax-property-entry path k v) prop-entry)
+  (define props (hash-ref prop-hash path (hash)))
+  (when (hash-has-key? props k)
+    (raise-arguments-error
+     'syntax-property-bundle
+     "multiple values for the same property key at the same path"
+     "path" path
+     "property key" k
+     "value" (hash-ref props k)
+     "other value" v))
+  (hash-set prop-hash path (hash-set props k v)))
 
 
 (define into-syntax-property-bundle
-  (reducer-map
-   (make-fold-reducer
-    (λ (prop-map prop-entry)
-      (match-define (syntax-property-entry path k v) prop-entry)
-      (define props (sorted-map-get prop-map path (hash)))
-      (when (hash-has-key? props k)
-        (raise-arguments-error
-         'syntax-property-bundle
-         "multiple values for the same property key at the same path"
-         "path" path
-         "property key" k
-         "value" (hash-ref props k)
-         "other value" v))
-      (sorted-map-put prop-map path (hash-set props k v)))
-    empty-property-map)
-   #:range constructor:syntax-property-bundle))
+  (reducer-map (make-fold-reducer property-hash-add (hash)) #:range property-hash->bundle))
 
 
 (define property-hashes-into-syntax-property-bundle
   (reducer-map
    (make-fold-reducer
-    (λ (prop-map prop-hash-entry)
+    (λ (prop-hash prop-hash-entry)
       (match-define (entry path props) prop-hash-entry)
       (cond
-        [(hash-empty? props) prop-map]
-        [(sorted-map-contains-key? prop-map path)
+        [(hash-empty? props) prop-hash]
+        [(hash-has-key? prop-hash path)
          (raise-arguments-error
           'syntax-property-bundle
           "multiple property hashes for the same path"
           "path" path
-          "properties" (sorted-map-get prop-map path)
+          "properties" (hash-ref prop-hash path)
           "other properties" props)]
-        [else (sorted-map-put prop-map path props)]))
-    empty-property-map)
-   #:range constructor:syntax-property-bundle))
+        [else (hash-set prop-hash path props)]))
+    (hash))
+   #:range property-hash->bundle))
 
 
+;; This is a loop instead of a use of into-syntax-property-bundle because transducer pipelines have a high
+;; cost per element, and analyzers make bundles with thousands of entries.
 (define (sequence->syntax-property-bundle prop-entry-seq)
-  (transduce prop-entry-seq #:into into-syntax-property-bundle))
+  (property-hash->bundle (for/fold ([prop-hash (hash)])
+                                   ([prop-entry prop-entry-seq])
+                           (property-hash-add prop-hash prop-entry))))
 
 
 (define (syntax-property-bundle . prop-entries)

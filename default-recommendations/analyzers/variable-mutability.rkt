@@ -13,7 +13,6 @@
          racket/match
          racket/stream
          rebellion/collection/entry
-         rebellion/streaming/transducer
          resyntax/default-recommendations/analyzers/private/expanded-id-table
          resyntax/private/analyzer
          resyntax/grimoire/syntax-path
@@ -58,15 +57,11 @@
     (define phase (syntax-property id 'phase))
     (expanded-id-table-set! variable-table (expanded-identifier id phase) 'mutable))
   
-  (transduce (in-expanded-id-table variable-table)
-             (mapping
-              (λ (e)
-                (define expanded-id (entry-key e))
-                (define mode (entry-value e))
-                (define id (expanded-identifier-syntax expanded-id))
-                (define path (syntax-property id 'expanded-path))
-                (syntax-property-entry path 'variable-mutability mode)))
-             #:into into-syntax-property-bundle))
+  (sequence->syntax-property-bundle
+   (for/list ([e (in-stream (in-expanded-id-table variable-table))])
+     (define id (expanded-identifier-syntax (entry-key e)))
+     (define path (syntax-property id 'expanded-path))
+     (syntax-property-entry path 'variable-mutability (entry-value e)))))
 
 
 (define variable-mutability-analyzer

@@ -12,10 +12,7 @@
 (provide syntax-tree)
 
 
-(require rebellion/base/option
-         rebellion/streaming/reducer
-         rebellion/streaming/transducer
-         syntax/parse)
+(require syntax/parse)
 
 
 (module+ test
@@ -37,7 +34,7 @@
     #:declare subtree (syntax-tree branch-identifier)
     #:cut
     #:with (leaf ...) #'(subtree.leaf ... ...)
-    #:attr rank (add1 (option-get (transduce (attribute subtree.rank) #:into (into-max)) 0)))
+    #:attr rank (add1 (apply max 0 (attribute subtree.rank))))
 
   (pattern other
     #:with (leaf ...) #'(other)

@@ -13,9 +13,12 @@
 (require racket/contract/base)
 
 
+;; This has no contract because it's called on every subform of every form that gets expanded.
+(provide syntax-original-path)
+
+
 (provide
  (contract-out
-  [syntax-original-path (-> syntax? (or/c syntax-path? #false))]
   [syntax-has-original-path? (-> syntax? boolean?)]
   [syntax-label-original-paths (-> syntax? syntax?)]
   [syntax-originally-neighbors? (-> syntax? syntax? boolean?)]
@@ -52,6 +55,7 @@
   (and (syntax-property stx original-syntax-path-key) #true))
 
 
+;; Returns a syntax path, or false.
 (define (syntax-original-path stx)
   ; The property value will be a cons tree if a macro produced a syntax object with the path property
   ; set. The main way this occurs is via `(begin x ...)`, as each of the `x` subforms counts as an

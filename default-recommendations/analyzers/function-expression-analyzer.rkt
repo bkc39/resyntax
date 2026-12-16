@@ -10,7 +10,6 @@
 
 
 (require racket/stream
-         rebellion/streaming/transducer
          resyntax/private/analyzer
          resyntax/grimoire/syntax-path
          resyntax/grimoire/syntax-property-bundle
@@ -55,5 +54,4 @@
    #:name 'function-expression-analyzer
    (λ (expanded-stx)
      (define labeled-stx (syntax-label-paths expanded-stx 'expansion-path))
-     (transduce (annotate-application-subexpressions labeled-stx)
-                #:into into-syntax-property-bundle))))
+     (sequence->syntax-property-bundle (annotate-application-subexpressions labeled-stx)))))

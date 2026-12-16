@@ -377,6 +377,8 @@
                                     #:comments comments
                                     #:analysis analysis
                                     #:rule-timings rule-timings)
+  (define namespace (source-code-analysis-namespace analysis))
+  (define code (source-code-analysis-code analysis))
 
   (define (refactor rule)
     (with-handlers
@@ -389,8 +391,8 @@
             absent)])
       (guarded-block
         (guard-match (present replacement)
-          (parameterize ([current-namespace (source-code-analysis-namespace analysis)])
-            (refactoring-rule-refactor rule syntax (source-code-analysis-code analysis)))
+          (parameterize ([current-namespace namespace])
+            (refactoring-rule-refactor rule syntax code))
           #:else absent)
         (guard (syntax-replacement-introduces-incorrect-bindings? replacement) #:else
           (define bad-ids (syntax-replacement-introduced-incorrect-identifiers replacement))
@@ -442,10 +444,10 @@
        result]
       [else (refactor rule)]))
 
-  (falsey->option
-   (for*/first ([rule (in-list rules)]
-                [result (in-option (refactor/timed rule))])
-     result)))
+  (or (for/or ([rule (in-list rules)])
+        (define result (refactor/timed rule))
+        (and (not (absent? result)) result))
+      absent))
 
 
 (define (refactor-visited-forms #:analysis analysis #:suite suite #:comments comments #:lines lines)

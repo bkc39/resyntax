@@ -12,7 +12,6 @@
 (require racket/list
          racket/stream
          rebellion/collection/entry
-         rebellion/streaming/transducer
          resyntax/default-recommendations/analyzers/private/expanded-id-table
          resyntax/private/analyzer
          resyntax/grimoire/syntax-path
@@ -141,12 +140,8 @@
    #:name 'identifier-usage-analyzer
    (λ (expanded-stx)
      (define table (fully-expanded-syntax-binding-table expanded-stx))
-     (transduce (in-expanded-id-table table)
-                (mapping
-                 (λ (entry)
-                   (define expanded-id (entry-key entry))
-                   (define usages (entry-value entry))
-                   (define bound-id (expanded-identifier-syntax expanded-id))
-                   (define exp-path (syntax-property bound-id 'expanded-path))
-                   (syntax-property-entry exp-path 'usage-count (length usages))))
-                #:into into-syntax-property-bundle))))
+     (sequence->syntax-property-bundle
+      (for/list ([e (in-stream (in-expanded-id-table table))])
+        (define bound-id (expanded-identifier-syntax (entry-key e)))
+        (define exp-path (syntax-property bound-id 'expanded-path))
+        (syntax-property-entry exp-path 'usage-count (length (entry-value e))))))))

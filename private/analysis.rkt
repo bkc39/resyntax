@@ -35,8 +35,6 @@
          rebellion/collection/sorted-map
          rebellion/collection/sorted-set
          rebellion/collection/vector/builder
-         rebellion/streaming/reducer
-         rebellion/streaming/transducer
          rebellion/type/record
          resyntax/default-recommendations/analyzers/identifier-usage
          resyntax/default-recommendations/analyzers/ignored-result-values
@@ -199,9 +197,8 @@
     (for ([e (in-sorted-map movement-table)])
       (match-define (entry orig-path exp-paths) e)
       (define num-orig-paths
-        (transduce exp-paths
-                   (filtering (λ (path) (syntax-original? (syntax-ref expanded path))))
-                   #:into into-count))
+        (for/sum ([path (in-sorted-set exp-paths)])
+          (if (syntax-original? (syntax-ref expanded path)) 1 0)))
       (when (>= num-orig-paths 2)
         (log-resyntax-debug
                         (string-append
@@ -223,52 +220,46 @@
           (datum->syntax context-stx (syntax-e child-stx) child-stx stx-to-use-for-props))
         (syntax-set program-stx orig-path enriched-child)))
 
+    ;; Maps the path of each original form to the path of the one expanded form that it became.
     (define property-selection-table
-      (transduce movement-table
-                 (filtering
-                  (λ (e)
-                    (match-define (entry orig-path exp-paths) e)
-                    (match (sorted-set-size exp-paths)
-                      [1 #true]
-                      [0 #false]
-                      [_
-                       (log-resyntax-debug
-                        (string-append
-                         "ignoring expansion analyzer properties for original path ~a because"
-                         " multiple expanded forms claim to originate from that path")
-                        orig-path)
-                       #false])))
-                 (mapping-values (λ (exp-paths) (present-value (sorted-set-least-element exp-paths))))
-                 #:into (into-sorted-map syntax-path<=>)))
+      (for/hash ([e (in-sorted-map movement-table)]
+                 #:do [(match-define (entry orig-path exp-paths) e)
+                       (define unambiguous? (equal? (sorted-set-size exp-paths) 1))
+                       (unless unambiguous?
+                         (log-resyntax-debug
+                          (string-append
+                           "ignoring expansion analyzer properties for original path ~a because"
+                           " multiple expanded forms claim to originate from that path")
+                          orig-path))]
+                 #:when unambiguous?)
+        (values orig-path (present-value (sorted-set-least-element exp-paths)))))
+
+    ;; Only the properties of forms that can be traced back to the original program are used. That's a
+    ;; small part of what analyzers return, since most expressions in expanded code come from macros.
+    (define selected-paths
+      (for/hash ([exp-path (in-hash-values property-selection-table)])
+        (values exp-path #true)))
 
     (define expansion-analyzer-props
-      (transduce analyzers
-                 (append-mapping
-                  (λ (analyzer)
-                    (define result (run-analyzer-with-timeout analyzer expanded program-source-name timeout-ms))
-                    (syntax-property-bundle-entries result)))
-                 (filtering
-                  (λ (prop-entry)
-                    (match-define (syntax-property-entry path key _value) prop-entry)
-                    (define valid? (syntax-contains-path? expanded path))
-                    (unless valid?
-                      (log-resyntax-warning
-                       (string-append
-                        "ignoring property with out-of-syntax path returned by analyzer\n"
-                        "  path: ~a\n"
-                        "  property key: ~a")
-                       path
-                       key))
-                    valid?))
-                 #:into into-syntax-property-bundle))
+      (sequence->syntax-property-bundle
+       (for*/list ([analyzer analyzers]
+                   [bundle (in-value (run-analyzer-with-timeout analyzer
+                                                                expanded
+                                                                program-source-name
+                                                                timeout-ms))]
+                   [e (in-sorted-map (syntax-property-bundle-as-map bundle))]
+                   #:do [(match-define (entry path props) e)]
+                   #:when (hash-has-key? selected-paths path)
+                   [(key value) (in-hash props)])
+         (syntax-property-entry path key value))))
 
     (define expansion-analyzer-props-adjusted-for-visits
-      (transduce property-selection-table
-                 (mapping-values
-                  (λ (exp-path)
-                    (syntax-property-bundle-get-immediate-properties expansion-analyzer-props
-                                                                     exp-path)))
-                 #:into property-hashes-into-syntax-property-bundle))
+      (sequence->syntax-property-bundle
+       (for*/list ([(orig-path exp-path) (in-hash property-selection-table)]
+                   [(key value) (in-hash (syntax-property-bundle-get-immediate-properties
+                                          expansion-analyzer-props
+                                          exp-path))])
+         (syntax-property-entry orig-path key value))))
 
     (when (log-level? resyntax-logger 'debug)
       (define props-str
