@@ -72,8 +72,10 @@
 
   (define cached-outputs
     (for*/hash ([t (in-list tasks)]
-                [output (in-value (and cache (analysis-cache-ref cache (task-cache-key t))))]
-                #:when output)
+                [entry (in-value (and cache (analysis-cache-ref cache (task-cache-key t))))]
+                #:when entry)
+      (match-define (list output log) entry)
+      (write-string log (current-error-port))
       (values (task-path t) output)))
 
   ;; Large files go first, so that the last file to finish isn't a large one that started late.
@@ -104,7 +106,7 @@
               ([reply (in-list (run-tasks remaining-tasks worker-arguments #:job-count job-count))])
       (match-define (list t output log) reply)
       (when (and cache (not (had-problem? log)))
-        (analysis-cache-set! cache (task-cache-key t) output))
+        (analysis-cache-set! cache (task-cache-key t) (list output (without-progress log))))
       (hash-set outputs (task-path t) output)))
 
   (for/list ([path (in-list (sort (hash-keys outputs) path<?))])
@@ -112,19 +114,25 @@
 
 
 ;; Problems that may not happen again even if the file doesn't change, such as a timeout on a busy
-;; machine or a required module that doesn't compile. Files that had one are analyzed again.
+;; machine or a required module that doesn't compile. Files that had one are analyzed again. A language
+;; without a refactoring suite isn't such a problem.
 (define problem-patterns
   (list #rx"timed out after"
         #rx"failed with error"
         #rx"refactoring attempt failed"
         #rx"does not compile"
-        #rx"could not load"
-        #rx"resyntax: skipping"))
+        #rx"encountered an error"
+        #px"could not load [^\n]*\n  language: [^\n]*\n  error:\n(?> *)(?!dynamic-require: unknown module)"))
 
 
 (define (had-problem? log)
   (for/or ([pattern (in-list problem-patterns)])
     (regexp-match? pattern log)))
+
+
+;; Warnings about a file are printed again when its results come from the cache.
+(define (without-progress log)
+  (regexp-replace* #px"(?m:^resyntax: analyzing [^\n]*\n)" log ""))
 
 
 ;; Compilation errors aren't raised because analyzing the file reports them.
@@ -173,6 +181,8 @@
              #false
              #false
              (find-exe)
+             "-W"
+             "none"
              "-l-"
              "resyntax/private/analysis-worker"
              worker-arguments))
@@ -292,6 +302,21 @@
            (analyze directory '("a.rkt") #:cache-directory cache-directory #:compile? #true))
          (check-equal? outputs '(""))
          (check-true (string-contains? log "encountered an error during initial analysis"))))))
+
+  (test-case "warnings about unchanged files are printed again"
+    (call-with-files
+     (hash "a.rkt" "#lang info\n(define name \"a\")\n")
+     (λ (directory)
+       (define cache-directory (build-path directory "cache"))
+       (define-values (first-outputs first-log)
+         (analyze directory '("a.rkt") #:cache-directory cache-directory))
+       (define-values (second-outputs second-log)
+         (analyze directory '("a.rkt") #:cache-directory cache-directory))
+       (check-true (string-contains? first-log "because it's written in #lang info"))
+       (check-equal? second-log first-log)
+       (check-equal? second-outputs first-outputs)
+       (check-true (for/or ([path (in-directory cache-directory)])
+                     (file-exists? path))))))
 
   (test-case "files are compiled first"
     (call-with-files

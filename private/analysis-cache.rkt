@@ -16,8 +16,8 @@
   [open-analysis-cache
    (-> path-string? #:suite-module module-path? #:configuration any/c analysis-cache?)]
   [analysis-cache-key (-> analysis-cache? complete-path? any/c string?)]
-  [analysis-cache-ref (-> analysis-cache? string? (or/c string? #false))]
-  [analysis-cache-set! (-> analysis-cache? string? string? void?)]
+  [analysis-cache-ref (-> analysis-cache? string? (or/c (listof string?) #false))]
+  [analysis-cache-set! (-> analysis-cache? string? (listof string?) void?)]
   [module-path-file (-> module-path? (or/c path? #false))]))
 
 
@@ -67,15 +67,15 @@
 (define (analysis-cache-ref cache key)
   (define path (entry-path cache key))
   (with-handlers ([exn:fail:filesystem? (λ (_) #false)])
-    (define output (unportable (file->string path)))
+    (define strings (map unportable (file->value path)))
     (file-or-directory-modify-seconds path (current-seconds))
-    output))
+    strings))
 
 
-(define (analysis-cache-set! cache key output)
+(define (analysis-cache-set! cache key strings)
   (define path (entry-path cache key))
   (make-directory* (path-only path))
-  (call-with-atomic-output-file path (λ (out _) (write-string (portable output) out) (void))))
+  (call-with-atomic-output-file path (λ (out _) (write (map portable strings) out) (void))))
 
 
 (define (entry-path cache key)
@@ -162,6 +162,9 @@
       (proc path))
     (delete-directory/files directory))
 
+  (define (report path)
+    (list (format "resyntax: ~a:1:0 [rule]" path) "a \"warning\"\n"))
+
   (define (open-test-cache directory [configuration 'configuration])
     (dynamic-require suite-module #false)
     (open-analysis-cache directory #:suite-module suite-module #:configuration configuration))
@@ -170,9 +173,6 @@
     (define directory (make-temporary-directory "resyntax-cache-test-~a"))
     (define code "#lang racket/base\n")
     (define cache (open-test-cache directory))
-    (define (report path)
-      (format "resyntax: ~a:1:0 [rule]" path))
-
     (call-in-checkout
      code
      (λ (path)
